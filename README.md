@@ -18,15 +18,27 @@ npm install
 Copy-Item .env.example .env   # then set ANTHROPIC_API_KEY in .env
 ```
 
+## Choose a model backend
+
+The engine has two providers. Pick one with `PROVIDER`:
+
+- **`anthropic`** (default): calls the Anthropic Messages API over HTTP. Needs `ANTHROPIC_API_KEY`.
+- **`agy`**: runs each model turn through the `agy` CLI (`agy --print --output-format stream-json`). Needs no API key, but agy is slower and its tool calls go through text, not the Anthropic tool API. See [DECISIONS.md](DECISIONS.md) §11.
+
 ## Run
 
 ```powershell
 # Terminal: run one task and print streamed output
 npm run cli -- "What is 2 + 3, and what time is it now?"
 
+# Same task through the agy CLI
+$env:PROVIDER="agy"; npm run cli -- "What is 2 + 3, and what time is it now?"
+
 # Server on PORT (default 3000)
 npm start
 ```
+
+In Git Bash, use `PROVIDER=agy npm run cli -- "..."`.
 
 Call the server and watch the stream:
 
@@ -42,7 +54,13 @@ Each SSE message has `event: <type>` and `data: <json>`. Types: `step`, `text_de
 npm test
 ```
 
-The suite runs 21 offline tests. It needs no API key.
+The suite runs 34 offline tests. It needs no API key and does not call agy.
+
+Live checks (these need the real backend):
+
+- agy, one tool: `PROVIDER=agy npm run cli -- "What is 2 + 3? Use add_numbers."` produced a tool call, a result of `5`, and a final answer.
+- agy, two tools in one turn: add and get_current_time ran together and both results were correct.
+- SSE endpoint with agy: 200 OK, `text/event-stream`, one tool call, `done` with `end_turn`.
 
 | File | What it covers |
 |---|---|
@@ -52,6 +70,7 @@ The suite runs 21 offline tests. It needs no API key.
 | `src/test/anthropic.test.ts` | stubbed HTTP: two 503s then success, SSE text and tool_use parsing, no retry on 400 |
 | `src/test/agent.test.ts` | multi-step task (tool call then answer), `maxSteps` stop |
 | `src/test/server.test.ts` | real HTTP server: SSE event stream, 400 on bad body |
+| `src/test/agy.test.ts` | agy tool-call parser (split tags, malformed JSON), agy line parser, prompt builder, provider with fake spawn |
 
 Injected failures are the reliability check: the retry tests simulate failing responses and verify the retry count and delays.
 
@@ -59,8 +78,12 @@ Injected failures are the reliability check: the retry tests simulate failing re
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | (required) | API key. Keep it in `.env`, never commit it |
-| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model ID |
+| `PROVIDER` | `anthropic` | `anthropic` or `agy` |
+| `ANTHROPIC_API_KEY` | (required for `anthropic`) | API key. Keep it in `.env`, never commit it |
+| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model ID for the Anthropic provider |
+| `AGY_MODEL` | `claude-sonnet-5-5-low` | agy model. Run `agy models` to list them |
+| `AGY_BIN` | `agy` | Path to the agy executable, if it is not on PATH |
+| `AGY_MODE` | `plan` | agy execution mode: `plan`, `accept-edits`, or `auto` |
 | `PORT` | `3000` | Server port |
 | `MAX_STEPS` | `8` | Max model calls per task |
 | `MAX_TOKENS` | `1024` | Max output tokens per call |
@@ -73,7 +96,8 @@ Injected failures are the reliability check: the retry tests simulate failing re
 ```
 src/
   agent.ts          agent loop (async generator of events)
-  provider/         anthropic.ts (raw HTTP + SSE), scripted.ts (offline replay)
+  provider/         anthropic.ts (raw HTTP + SSE), agy.ts (agy CLI backend), scripted.ts (offline replay)
+  make-provider.ts  picks the backend from PROVIDER
   retry.ts          exponential backoff with jitter
   truncate.ts       token-budget history truncation
   tools.ts          tool registry, parallel runs, timeouts

@@ -1,10 +1,11 @@
 import { runAgent } from "./agent.js";
 import { builtinTools } from "./builtin-tools.js";
 import { loadConfig } from "./config.js";
-import { AnthropicProvider } from "./provider/anthropic.js";
+import { makeProvider } from "./make-provider.js";
 import { ToolRegistry } from "./tools.js";
 
 // Usage: node dist/cli.js "What is 2 + 3, and what time is it?"
+// Set PROVIDER=agy to run through the agy CLI instead of the Anthropic API.
 const task = process.argv.slice(2).join(" ").trim();
 if (!task) {
   console.error('usage: node dist/cli.js "your task"');
@@ -12,12 +13,8 @@ if (!task) {
 }
 
 const config = loadConfig();
-if (!config.apiKey) {
-  console.error("Set ANTHROPIC_API_KEY first (see .env.example).");
-  process.exit(1);
-}
+const provider = makeProvider(config);
 
-const provider = new AnthropicProvider({ apiKey: config.apiKey, model: config.model });
 for await (const ev of runAgent(task, {
   provider,
   tools: new ToolRegistry(builtinTools),

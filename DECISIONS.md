@@ -30,6 +30,28 @@ Token counts are estimated at 4 characters per token. This is a heuristic, not a
 The SSE handler aborts the model request and tool calls when the client disconnects, so no work continues after the client leaves.
 
 ## 10. Known gaps
-- The live Anthropic path has not been run against the real API. It needs `ANTHROPIC_API_KEY`. The tests use stubbed `fetch` and scripted providers.
+- The live Anthropic path has not been run against the real API. It needs `ANTHROPIC_API_KEY`. The tests use stubbed `fetch` and scripted providers. The live runs so far went through agy (§11).
 - No latency or cost benchmark yet. The brief's goal is not strictly measurable, so none was added.
 - No input validation of tool arguments against `input_schema`. Tools currently cast their input.
+
+## 11. The agy provider: a CLI as the model backend
+`PROVIDER=agy` runs each model turn as `agy --print=<prompt> --output-format stream-json`. The adapter is in `src/provider/agy.ts`. The reasons, and the limits, are below.
+
+**Why this design**
+- agy has no tool-calling API. Tools are listed in the prompt, and the model writes calls as `<tool_call>{"id","name","input"}</tool_call>`. A streaming parser (`ToolCallParser`) turns those into `tool_use` events. It handles tags split across chunks, and passes malformed blocks through as text.
+- The prompt goes on the command line, because stdin and NDJSON input were not accepted by this agy build (probed). The command line is capped near 32K characters on Windows, so `maxPromptChars` is 28,000. The engine's `CONTEXT_TOKEN_BUDGET` keeps history under that. An over-long prompt is rejected before agy starts.
+- Each turn is a new agy conversation. The full history is resent every time, so the adapter is stateless.
+- Spawn uses an argument array with no shell, and runs in an empty temp folder (`agy-engine-scratch`), not the project.
+
+**Limits you should know**
+- **agy has its own tools** (shell, file read and write, browser, and more). The probe showed that even in `plan` mode the model tried `run_command`. The permission check blocked it, but the model still attempted it. The adapter treats any *started* agy tool step as an error and stops the turn. This is a guard, not a sandbox. It depends on agy's permission check and on the model following the prompt.
+- **Each call carries about 36k input tokens** of agy's own context (the probe reported this for a one-line prompt). Expect a few seconds of latency per turn and a noticeable share of agy's quota. The Anthropic provider is much cheaper per call.
+- **Tool use is text-based**, so the model can mis-format a call. Malformed calls reach the user as text, not as tool calls. This is a weaker contract than Anthropic's native tool use.
+- `AGY_MODE` defaults to `plan`. `accept-edits` and `auto` are available, but nothing here needs them, and `auto` lets agy act without asking.
+
+**What was verified live** (through the agy provider):
+- One tool: `add_numbers` ran and the final answer was `5`.
+- Two tools in one turn: `add_numbers` and `get_current_time` both ran and both results were correct.
+- SSE endpoint: 200 OK, one tool call, `done` with `end_turn`.
+
+The Anthropic adapter is still unverified live.
