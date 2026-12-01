@@ -64,6 +64,22 @@ All of these used agy's structured output (`--json-schema`):
 - agy, two tools in one turn: add_numbers and get_current_time both ran, and both results were correct.
 - SSE endpoint with agy: 200 OK, `text/event-stream`, one tool call, `done` with `end_turn`.
 
+More live agy checks: `npm run build` then `node scripts/agy-live-checks.mjs` (add a case name to run one; each case uses agy quota). Results from the last run:
+
+| Case | Result |
+|---|---|
+| plain answer, no tools | Answered, `end_turn` after 1 step |
+| single tool (19 + 23) | `42`, correct |
+| chained tools (1+2, then +10) | `13`, correct, 3 steps |
+| unknown tool (`multiply`) | Did not invent a call. Answered 42 itself and said no multiply tool exists |
+| tool timeout (1 s limit, 3 s wait) | `ERR ... timed out after 1000ms` reached the model, which reported it |
+| shell attempt (`whoami`) | Refused in the structured output with no tool call. The agy tool guard was not triggered |
+| step limit (`maxSteps: 1`) | Stopped with `max_steps` after 1 step |
+| history truncation (budget 150 tokens, 3 chained adds) | `113`, correct, 4 steps. Whether truncation fired was not logged |
+| repeat runs | 2 of 3 matched. The third failed: agy reported its third-party quota was reached |
+
+The quota failure is agy's limit, not the engine's. The engine surfaced it as `agy failed: ...`.
+
 | File | What it covers |
 |---|---|
 | `src/test/truncate.test.ts` | budget truncation, tool-call pairing, role alternation, latest-turn retention |
