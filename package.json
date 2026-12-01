@@ -1,0 +1,20 @@
+{
+  "name": "framework-free-tool-calling-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent loop with streaming, retries, parallel tools, and history truncation. No agent frameworks.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "cli": "node dist/cli.js",
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}
