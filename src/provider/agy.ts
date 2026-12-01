@@ -5,127 +5,100 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message, ModelProvider, ModelRequest, StreamEvent } from "../types.js";
 
-// Provider that runs each model turn through the `agy` CLI (print mode, stream-json output).
-// agy has no tool-calling API, so tools are described in the prompt and calls are parsed from
-// text between <tool_call> tags.
+// Provider that runs each model turn through the `agy` CLI. The turn's output is forced into a
+// JSON schema with agy's --json-schema flag, so text and tool calls come back as structured data.
+// No Gemini or Anthropic API is called here; agy is the only model access.
 
-export const OPEN_TAG = "<tool_call>";
-export const CLOSE_TAG = "</tool_call>";
+/** The shape agy must return each turn. agy validates the output against this schema. */
+export const TURN_SCHEMA = {
+  type: "object",
+  properties: {
+    text: { type: "string", description: "What to tell the user. Empty while only calling tools." },
+    tool_calls: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Name of a tool from the provided list." },
+          input: { type: "object", description: "Arguments for the tool, as a JSON object." },
+        },
+        required: ["name", "input"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["text", "tool_calls"],
+  additionalProperties: false,
+} as const;
+
+export const TURN_SCHEMA_JSON = JSON.stringify(TURN_SCHEMA);
+
+export interface TurnOutput {
+  text: string;
+  toolCalls: Array<{ name: string; input: Record<string, unknown> }>;
+}
 
 // ---------- prompt ----------
 
 export function buildPrompt(req: ModelRequest): string {
   const tools = req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.input_schema }));
   const parts = [
-    "You are the model inside an external agent loop. Reply as the assistant only.",
-    "Do not use your own tools, files, shell commands, or browser. Use only the tools listed below.",
+    "You are the model inside an external agent loop.",
+    "Reply with one JSON object that matches the required schema. Do not use your own tools, files, shell, or browser.",
+    "Fields: text is what to tell the user (leave it empty while you are only calling tools). tool_calls lists the tools to run now, each as {name, input}. Use an empty list when you have the final answer.",
     req.system ? `System instructions:\n${req.system}` : "",
     tools.length > 0
       ? `Available tools (JSON):\n${JSON.stringify(tools)}`
-      : "No tools are available. Answer in plain text.",
-    tools.length > 0
-      ? [
-          "To call a tool, write one block per call, each on its own line, exactly in this form:",
-          `${OPEN_TAG}{"id":"<unique id>","name":"<tool name>","input":{...}}${CLOSE_TAG}`,
-          "Then stop. The results arrive in the next turn as [tool result for <id>].",
-        ].join("\n")
-      : "",
+      : "No tools are available. Set tool_calls to an empty list.",
+    "Tool results appear in the conversation below. Use them to decide the next step.",
     `Conversation so far:\n${transcript(req.messages)}`,
-    "Write only the assistant's next turn now.",
+    "Produce the next assistant turn now.",
   ];
   return parts.filter(Boolean).join("\n\n");
 }
 
+/** Renders history as plain text. Tool results are labeled with the name of the tool that produced them. */
 export function transcript(messages: Message[]): string {
+  const names = new Map<string, string>();
+  for (const m of messages) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) if (b.type === "tool_use") names.set(b.id, b.name);
+  }
   return messages
     .map((m) => {
       if (typeof m.content === "string") return `[${m.role}]\n${m.content}`;
       const lines = m.content.map((b) => {
         if (b.type === "text") return b.text;
-        if (b.type === "tool_use") return `${OPEN_TAG}${JSON.stringify({ id: b.id, name: b.name, input: b.input })}${CLOSE_TAG}`;
-        return `[tool result for ${b.tool_use_id}${b.is_error ? " (error)" : ""}]\n${b.content}`;
+        if (b.type === "tool_use") return `(called tool ${b.name} with ${JSON.stringify(b.input)})`;
+        const from = names.get(b.tool_use_id) ?? "unknown tool";
+        return `[tool result from ${from}${b.is_error ? " (error)" : ""}]\n${b.content}`;
       });
       return `[${m.role}]\n${lines.join("\n")}`;
     })
     .join("\n\n");
 }
 
-// ---------- tool-call stream parser ----------
+// ---------- structured output ----------
 
-export type ParsedChunk =
-  | { type: "text"; text: string }
-  | { type: "call"; id: string; name: string; input: unknown };
-
-/**
- * Splits streamed text into plain text and tool calls. Tags can arrive split across chunks,
- * so a possible partial tag at the end of a chunk is held back until the next chunk arrives.
- * Malformed tool-call blocks are passed through as text, so nothing is silently lost.
- */
-export class ToolCallParser {
-  private buffer = "";
-  private inside = false;
-
-  push(chunk: string): ParsedChunk[] {
-    this.buffer += chunk;
-    const out: ParsedChunk[] = [];
-    for (;;) {
-      if (!this.inside) {
-        const open = this.buffer.indexOf(OPEN_TAG);
-        if (open >= 0) {
-          if (open > 0) out.push({ type: "text", text: this.buffer.slice(0, open) });
-          this.buffer = this.buffer.slice(open + OPEN_TAG.length);
-          this.inside = true;
-          continue;
-        }
-        const hold = partialTagSuffix(this.buffer, OPEN_TAG);
-        const safe = this.buffer.length - hold;
-        if (safe > 0) out.push({ type: "text", text: this.buffer.slice(0, safe) });
-        this.buffer = this.buffer.slice(safe);
-        break;
-      }
-      const close = this.buffer.indexOf(CLOSE_TAG);
-      if (close < 0) break;
-      const raw = this.buffer.slice(0, close);
-      this.buffer = this.buffer.slice(close + CLOSE_TAG.length);
-      this.inside = false;
-      out.push(parseCall(raw));
+/** Checks agy's structured output and returns it typed. Throws on any shape the engine can't use. */
+export function parseTurn(value: unknown): TurnOutput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("agy structured output is not an object");
+  }
+  const v = value as Record<string, unknown>;
+  if (typeof v.text !== "string") throw new Error("agy structured output: text must be a string");
+  if (!Array.isArray(v.tool_calls)) throw new Error("agy structured output: tool_calls must be an array");
+  const toolCalls = v.tool_calls.map((c, i) => {
+    const call = c as Record<string, unknown> | null;
+    if (!call || typeof call.name !== "string" || call.name.length === 0) {
+      throw new Error(`agy structured output: tool_calls[${i}].name must be a non-empty string`);
     }
-    return out;
-  }
-
-  /** Call at end of stream. An unclosed block is emitted as text. */
-  flush(): ParsedChunk[] {
-    const out: ParsedChunk[] = [];
-    if (this.inside) {
-      out.push({ type: "text", text: OPEN_TAG + this.buffer });
-    } else if (this.buffer) {
-      out.push({ type: "text", text: this.buffer });
+    if (!call.input || typeof call.input !== "object" || Array.isArray(call.input)) {
+      throw new Error(`agy structured output: tool_calls[${i}].input must be an object`);
     }
-    this.buffer = "";
-    this.inside = false;
-    return out;
-  }
-}
-
-/** Length of the longest suffix of s that is a proper prefix of tag. */
-function partialTagSuffix(s: string, tag: string): number {
-  for (let k = Math.min(tag.length - 1, s.length); k > 0; k--) {
-    if (s.endsWith(tag.slice(0, k))) return k;
-  }
-  return 0;
-}
-
-function parseCall(raw: string): ParsedChunk {
-  try {
-    const obj = JSON.parse(raw.trim());
-    if (obj && typeof obj.name === "string" && obj.name.length > 0) {
-      const id = typeof obj.id === "string" && obj.id.length > 0 ? obj.id : `agy_${randomUUID().slice(0, 8)}`;
-      return { type: "call", id, name: obj.name, input: obj.input ?? {} };
-    }
-  } catch {
-    // fall through to text
-  }
-  return { type: "text", text: OPEN_TAG + raw + CLOSE_TAG };
+    return { name: call.name, input: call.input as Record<string, unknown> };
+  });
+  return { text: v.text, toolCalls };
 }
 
 // ---------- agy stream-json lines ----------
@@ -133,7 +106,7 @@ function parseCall(raw: string): ParsedChunk {
 export type AgyLine =
   | { type: "text"; text: string }
   | { type: "tool"; name: string; state: string }
-  | { type: "result"; ok: boolean; error?: string };
+  | { type: "result"; ok: boolean; error?: string; structured?: unknown };
 
 /** Parses one stream-json line from agy. Returns null for lines this adapter does not use. */
 export function parseAgyLine(line: string): AgyLine | null {
@@ -158,7 +131,12 @@ export function parseAgyLine(line: string): AgyLine | null {
   if (obj.event === "result") {
     const r = obj.result ?? {};
     const ok = r.status === "SUCCESS";
-    return { type: "result", ok, error: ok ? undefined : String(r.error ?? `agy status ${r.status}`) };
+    return {
+      type: "result",
+      ok,
+      error: ok ? undefined : String(r.error ?? `agy status ${r.status}`),
+      structured: r.structured_output,
+    };
   }
   return null;
 }
@@ -199,6 +177,8 @@ export class AgyProvider implements ModelProvider {
       this.opts.model,
       "--mode",
       this.opts.mode ?? "plan",
+      "--json-schema",
+      TURN_SCHEMA_JSON,
     ];
 
     let child: ChildProcess;
@@ -218,75 +198,51 @@ export class AgyProvider implements ModelProvider {
     let stderr = "";
     child.stderr?.on("data", (d: Buffer | string) => (stderr += d.toString()));
 
-    const parser = new ToolCallParser();
+    const state: { result?: AgyResultLine } = {};
     const decoder = new TextDecoder();
     let pending = "";
-    let sawResult = false;
-    let sawCalls = false;
 
     try {
       for await (const chunk of child.stdout as AsyncIterable<Buffer | string>) {
         pending += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
         let nl: number;
         while ((nl = pending.indexOf("\n")) !== -1) {
-          const line = pending.slice(0, nl);
+          this.handleLine(pending.slice(0, nl), state);
           pending = pending.slice(nl + 1);
-          const events = this.handleLine(line, parser);
-          for (const ev of events.chunks) {
-            if (ev.type === "text") yield { type: "text_delta", text: ev.text };
-            else {
-              sawCalls = true;
-              yield { type: "tool_use", id: ev.id, name: ev.name, input: ev.input };
-            }
-          }
-          if (events.result) {
-            sawResult = true;
-            if (!events.result.ok) throw new Error(`agy failed: ${events.result.error}`);
-          }
         }
       }
       pending += decoder.decode();
-      if (pending.trim()) {
-        const events = this.handleLine(pending, parser);
-        for (const ev of events.chunks) {
-          if (ev.type === "text") yield { type: "text_delta", text: ev.text };
-          else {
-            sawCalls = true;
-            yield { type: "tool_use", id: ev.id, name: ev.name, input: ev.input };
-          }
-        }
-        if (events.result) {
-          sawResult = true;
-          if (!events.result.ok) throw new Error(`agy failed: ${events.result.error}`);
-        }
-      }
-      for (const ev of parser.flush()) {
-        if (ev.type === "text") yield { type: "text_delta", text: ev.text };
-      }
+      if (pending.trim()) this.handleLine(pending, state);
+
       if (spawnError) throw new Error(`could not start agy: ${spawnError.message}`);
-      if (!sawResult) {
+      if (!state.result) {
         throw new Error(`agy ended without a result. stderr: ${stderr.trim().slice(0, 500) || "(empty)"}`);
       }
-      yield { type: "message_stop", stop_reason: sawCalls ? "tool_use" : "end_turn" };
+      if (!state.result.ok) throw new Error(`agy failed: ${state.result.error}`);
+      if (state.result.structured === undefined) {
+        throw new Error("agy returned no structured_output. Check that the agy version supports --json-schema.");
+      }
+
+      const turn = parseTurn(state.result.structured);
+      if (turn.text) yield { type: "text_delta", text: turn.text };
+      for (const call of turn.toolCalls) {
+        yield { type: "tool_use", id: `agy_${randomUUID().slice(0, 8)}`, name: call.name, input: call.input };
+      }
+      yield { type: "message_stop", stop_reason: turn.toolCalls.length > 0 ? "tool_use" : "end_turn" };
     } finally {
       if (child.exitCode === null && !child.killed) child.kill();
     }
   }
 
-  private handleLine(
-    line: string,
-    parser: ToolCallParser,
-  ): { chunks: ParsedChunk[]; result?: { ok: boolean; error?: string } } {
+  private handleLine(line: string, state: { result?: AgyResultLine }): void {
     const parsed = parseAgyLine(line);
-    if (!parsed) return { chunks: [] };
-    if (parsed.type === "text") return { chunks: parser.push(parsed.text) };
-    if (parsed.type === "tool") {
+    if (!parsed) return;
+    if (parsed.type === "tool" && parsed.state === "ACTIVE") {
       // The prompt forbids agy's own tools. If one starts, stop the turn instead of letting it run.
-      if (parsed.state === "ACTIVE") {
-        throw new Error(`agy tried to use its own tool "${parsed.name}". Turn stopped; the prompt forbids agy tools.`);
-      }
-      return { chunks: [] };
+      throw new Error(`agy tried to use its own tool "${parsed.name}". Turn stopped; the prompt forbids agy tools.`);
     }
-    return { chunks: [], result: { ok: parsed.ok, error: parsed.error } };
+    if (parsed.type === "result") state.result = parsed;
   }
 }
+
+type AgyResultLine = Extract<AgyLine, { type: "result" }>;

@@ -23,7 +23,7 @@ Copy-Item .env.example .env   # then set ANTHROPIC_API_KEY in .env
 The engine has two providers. Pick one with `PROVIDER`:
 
 - **`anthropic`** (default): calls the Anthropic Messages API over HTTP. Needs `ANTHROPIC_API_KEY`.
-- **`agy`**: runs each model turn through the `agy` CLI (`agy --print --output-format stream-json`). Needs no API key, but agy is slower and its tool calls go through text, not the Anthropic tool API. See [DECISIONS.md](DECISIONS.md) §11.
+- **`agy`**: runs each model turn through the `agy` CLI. Text and tool calls come back as agy's structured output (`--json-schema`), so no Gemini or Anthropic API is called. Needs no API key, but agy is slower, and each turn comes back whole rather than token by token. See [DECISIONS.md](DECISIONS.md) §11.
 
 ## Run
 
@@ -58,8 +58,10 @@ The suite runs 34 offline tests. It needs no API key and does not call agy.
 
 Live checks (these need the real backend):
 
-- agy, one tool: `PROVIDER=agy npm run cli -- "What is 2 + 3? Use add_numbers."` produced a tool call, a result of `5`, and a final answer.
-- agy, two tools in one turn: add and get_current_time ran together and both results were correct.
+All of these used agy's structured output (`--json-schema`):
+
+- agy, one tool: `PROVIDER=agy npm run cli -- "Add 2 and 3 with add_numbers..."` made a tool call, got a result of `5`, and gave a final answer.
+- agy, two tools in one turn: add_numbers and get_current_time both ran, and both results were correct.
 - SSE endpoint with agy: 200 OK, `text/event-stream`, one tool call, `done` with `end_turn`.
 
 | File | What it covers |
