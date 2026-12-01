@@ -1,7 +1,7 @@
 # Framework-Free Streaming Tool-Calling Engine
 
 > Role: Agentic AI / Applied AI Engineer · Project 1
-> Build order: 1 of 40 · Status: not started
+> Build order: 1 of 40 · Status: done (21 offline tests pass; live API not yet run)
 
 ## Goal
 Build an agent from scratch (zero LangChain/LangGraph) with manual message-history truncation, exponential backoff retries, parallel tool execution, and SSE token streaming.
